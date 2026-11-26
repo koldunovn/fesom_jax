@@ -62,6 +62,9 @@ def test_plan_chunks_cold_and_continuation():
         [(0, 4, True), (4, 4, False), (8, 2, False)]
     # restart-continuation (start>0): the first chunk CONTINUES AB2 (no cold bootstrap)
     assert plan_chunks(4, 4, start_step=8, dt=180.0)[0].bootstrap_ab2 is False
+    # an OMIP cycle start (a restart's state at step 0): no chunk bootstraps
+    assert [c.bootstrap_ab2 for c in plan_chunks(10, 4, start_step=0, dt=180.0, restarted=True)] == \
+        [False, False, False]
 
 
 def test_plan_chunks_dt_ramp():
@@ -420,7 +423,9 @@ def test_monthly_output(core2_setup, tmp_path):
     assert int(g.attrs["n_samples"]) > 0, "init().update() must fold samples (count>0, not zeros)"
     lat, temp = np.asarray(g["lat"]), np.asarray(g["temp"])[0]
     owned = lat > -89.0                                   # non-sentinel (real-owner) lanes
-    assert owned.any() and np.all(np.isfinite(temp[:, owned])), "owned monthly temp means finite"
+    wet = np.asarray(fx["mesh"].node_layer_mask).T                # [nz, nod2]: the water layers
+    assert owned.any() and np.all(np.isfinite(temp[:, owned][wet[:, owned]])), "owned monthly temp means finite"
+    assert np.all(np.isnan(temp[~wet])), "NaN below the bottom"
 
     # the start-step gate: with monthly_start_step past the run, NOTHING is written
     monthly2 = tmp_path / "monthly2"
@@ -429,3 +434,121 @@ def test_monthly_output(core2_setup, tmp_path):
     assert not list(monthly2.glob("[0-9]*_[0-9]*")), "monthly_start_step gate must suppress output"
     print(f"MONTHLY_OUTPUT_OK ({months}; fields {sorted(keys - {'lon', 'lat'})}, "
           f"n_samples={int(g.attrs['n_samples'])})")
+
+
+@have_forcing
+def test_cycle_start(core2_setup, tmp_path, monkeypatch):
+    """An OMIP cycle start (``cycle_start=True``, fesom3-jax's tools/run_cycles.py protocol): the restart's state with
+    the clock at step 0 and AB2 carried on. With the forcing injected, the clock only names the steps, so the cycle
+    start must be BITWISE the plain continuation of the same restart over the same forcing. The run counts its steps
+    from 0 (``res.step``) and names its archival restart by the cycle's calendar.
+
+    A restart never re-bootstraps AB2 at step 0 (``plan_chunks(restarted=True)``), so a restart whose step is
+    rewritten to 0 is bitwise the cycle start too. The one exception is a cycle start from a restart written at
+    another dt: its AB2 history is stale, so the first step re-bootstraps it, and the result must differ from the
+    step-0 restart run at that dt, which carries the history on. The first chunk's ``bootstrap_ab2`` of every run is
+    recorded to pin which run bootstraps.
+
+    The other dt is DT/2 (a cycle run at a smaller dt), and its runs get ``sop=None``: ``run_from_config`` takes an
+    injected ``sop`` as the operator of ``cfg.dt``, and the fixture's is built for DT. The OMIP line passed it to its
+    runs at 2*DT, which solved the SSH with the wrong dt and were NaN everywhere within the 4 steps (job 29049110);
+    ``_owned_worst`` passes NaN against NaN as 0 (``max(0.0, nan)`` is 0.0), so its bitwise check compared two
+    blown-up states. With the DT operator at DT/2 the runs stay finite but reach |SSH| ~ 3e6 m (job 29049368).
+    Every compared run is therefore checked for a bounded SSH and velocity."""
+    import json
+    import shutil
+    from fesom_jax import run as run_mod
+    from fesom_jax import zarr_output
+    from fesom_jax.integrate_sharded import unfold_state
+    boots = []
+    _plan = run_mod.plan_chunks
+
+    def _record(*a, **k):
+        chunks = _plan(*a, **k)
+        boots.append(chunks[0].bootstrap_ab2)
+        return chunks
+
+    monkeypatch.setattr(run_mod, "plan_chunks", _record)
+    fx = core2_setup
+    common = dict(mesh=fx["mesh"], part=fx["part"], sm=fx["sm"], sop=fx["sop"], year=YEAR)
+    kw = dict(kpp=KppConfig(), dt=DT)
+    n, m = 4, 4
+    r = tmp_path / "r"
+    run_from_config(RunConfig(n_steps=n, restart_out=str(r), **kw), state0=fx["state"], forcing=fx["cf"],
+                    forcing_stack=jax.tree.map(lambda x: x[:n], fx["stack"]), **common)
+    stack0 = fx["cf"].stack(_chunk_dates(YEAR, DT, 0, m, None))     # the cycle's first steps: 1 January 1958
+    archive = tmp_path / "archive"
+    cyc = run_from_config(RunConfig(n_steps=m, restart_in=str(r), **kw), forcing=fx["cf"], forcing_stack=stack0,
+                          cycle_start=True, restart_archive_out=str(archive), **common)
+    cont = run_from_config(RunConfig(n_steps=m, restart_in=str(r), **kw), forcing=fx["cf"], forcing_stack=stack0,
+                           **common)
+    assert cyc.step == m and cont.step == n + m, (cyc.step, cont.step)
+    a, b = (unfold_state(x.state_p, 1) for x in (cyc, cont))
+    assert _owned_worst(a, b, fx["part"], fx["sm"], 1) == 0.0, "cycle start != the plain continuation"
+    last = zarr_output.resolve_latest_restart(str(archive))
+    assert Path(last).name == "fesom.1958.001.%05d" % round(m * DT), Path(last).name
+
+    r0 = tmp_path / "r0"                                   # the same restart, its step rewritten to 0
+    shutil.copytree(r, r0)
+    meta = json.loads((r0 / ".zattrs").read_text())
+    meta["step"] = 0
+    (r0 / ".zattrs").write_text(json.dumps(meta))
+    boot = run_from_config(RunConfig(n_steps=m, restart_in=str(r0), **kw), forcing=fx["cf"], forcing_stack=stack0,
+                           **common)
+    worst_boot = _owned_worst(a, unfold_state(boot.state_p, 1), fx["part"], fx["sm"], 1)
+    assert worst_boot == 0.0, f"a restart never re-bootstraps AB2 at step 0: step-0 restart != cycle start " \
+                              f"({worst_boot:.2e})"
+
+    kw2 = dict(kpp=KppConfig(), dt=DT / 2)                # a restart of another dt: AB2 re-bootstrapped
+    common2 = dict(common, sop=None)                      # the SSH operator of DT/2, built by the run
+    stack2 = fx["cf"].stack(_chunk_dates(YEAR, DT / 2, 0, m, None))
+    cyc2 = run_from_config(RunConfig(n_steps=m, restart_in=str(r), **kw2), forcing=fx["cf"], forcing_stack=stack2,
+                           cycle_start=True, **common2)
+    boot2 = run_from_config(RunConfig(n_steps=m, restart_in=str(r0), **kw2), forcing=fx["cf"], forcing_stack=stack2,
+                            **common2)
+    c2, b2 = unfold_state(cyc2.state_p, 1), unfold_state(boot2.state_p, 1)
+    nn, ne = int(fx["part"].myDim_nod2D[0]), int(fx["part"].myDim_elem2D[0])
+    for name, x in (("cycle start", a), ("continuation", b), ("cycle start at DT/2", c2), ("step-0 restart at DT/2", b2)):
+        eta, uv = np.asarray(x.eta_n)[0, :nn], np.asarray(x.uv)[0, :ne]
+        assert np.all(np.abs(eta) < 10.0) and np.all(np.abs(uv) < 10.0), \
+            f"{name}: max |SSH| {np.nanmax(np.abs(eta)):.3g} m, max |uv| {np.nanmax(np.abs(uv)):.3g} m/s"
+    worst2 = _owned_worst(c2, b2, fx["part"], fx["sm"], 1)
+    assert worst2 > 0.0, "a cycle start at another dt must re-bootstrap AB2 (the step-0 restart carries it on)"
+    #            cold   cyc    cont   boot   cyc2   boot2
+    assert boots == [True, False, False, False, True, False], boots
+    print(f"CYCLE_START_OK (bitwise the continuation and the step-0 restart; the re-bootstrap at another dt "
+          f"differs by {worst2:.2e})")
+
+
+@have_forcing
+def test_yearly_output(core2_setup, tmp_path):
+    """Yearly-mean output (the OMIP cycles, fesom3-jax's 11 fields): a 60-step run in January 1958 flushes one
+    store ``1958`` with temp/salt/u/v/w (3-D) and ssh/sst/sss/a_ice/m_ice/m_snow (2-D); sst is temp's top level."""
+    import zarr
+    fx = core2_setup
+    n = 60
+    stack = fx["cf"].stack(_chunk_dates(YEAR, DT, 0, n, None))
+    yearly = tmp_path / "yearly"
+    run_from_config(RunConfig(n_steps=n, kpp=KppConfig(), dt=DT), state0=fx["state"], forcing=fx["cf"],
+                    forcing_stack=stack, mesh=fx["mesh"], part=fx["part"], sm=fx["sm"], sop=fx["sop"], year=YEAR,
+                    chunk_steps=12, yearly_out=str(yearly))
+    years = sorted(p.name for p in yearly.iterdir() if p.is_dir())
+    assert years == ["1958"], years
+    g = zarr.open_group(str(yearly / "1958"), "r")
+    keys = set(g.array_keys())
+    want = {"temp", "salt", "u", "v", "w", "ssh", "sst", "sss", "a_ice", "m_ice", "m_snow"}
+    assert want <= keys, f"fields {keys}"
+    assert g["temp"].ndim == 3 and g["sst"].ndim == 2 and int(g.attrs["n_samples"]) == n
+    owned = np.asarray(g["lat"]) > -89.0
+    temp, sst, w = (np.asarray(g[k])[0] for k in ("temp", "sst", "w"))
+    assert np.array_equal(sst[owned], temp[0, owned])
+    # NaN below the bottom (layer mask for temp, interface mask for w), finite in the water, NaN the stores' fill
+    # value; the 2-D ice fields keep their zeros (open water is 0, not missing)
+    for x, mask in ((temp, fx["mesh"].node_layer_mask), (w, fx["mesh"].node_iface_mask)):
+        wet = np.asarray(mask).T
+        assert np.all(np.isfinite(x[wet])) and np.all(np.isnan(x[~wet])), "finite in the water, NaN below"
+    assert np.isnan(g["temp"].fill_value) and np.isnan(g["a_ice"].fill_value)
+    a_ice = np.asarray(g["a_ice"])[0]
+    assert np.all(np.isfinite(a_ice)) and (a_ice == 0).any(), "open-water a_ice stays 0"
+    print(f"YEARLY_OUTPUT_OK ({sorted(keys - {'lon', 'lat', 'time'})}; NaN below the bottom: "
+          f"{int(np.isnan(temp).sum())} of {temp.size})")

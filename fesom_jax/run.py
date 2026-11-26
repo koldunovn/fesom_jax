@@ -97,7 +97,8 @@ def plan_chunks(n_steps: int, chunk_steps: int, *, start_step: int = 0, dt_ramp=
     ``split_at`` (year) boundary is forcing-only — same dt, AB2 continuous ⇒ it does NOT bootstrap.
 
     ``restarted``: the run starts from a restart, which carries the AB2 history even at step 0 (a converted FESOM2
-    restart dated at the forcing start, e.g. jaxcpl's 1855 ocean as 1958-01-01): its step 0 does not bootstrap.
+    restart dated at the forcing start, e.g. jaxcpl's 1855 ocean as 1958-01-01, or an OMIP forcing cycle,
+    ``run_from_config(cycle_start=True)``, whose clock is set back to step 0): its step 0 does not bootstrap.
     ``False`` (a cold start, the default) keeps the rule above."""
     if chunk_steps <= 0:
         raise ValueError("chunk_steps must be > 0")
@@ -352,8 +353,9 @@ def run_from_config(cfg: RunConfig, *, mesh, part, sm=None, sop=None, forcing=No
                     restart_archive_out=None, restart_archive_period=None,
                     restart_archive_length=1,
                     daily_out=None, daily_start_step=0,
-                    monthly_out=None, monthly_start_step=0, chunk_diagnostics=False,
-                    output_layout="global", budget=False):
+                    monthly_out=None, monthly_start_step=0,
+                    yearly_out=None, yearly_start_step=0, cycle_start=False,
+                    chunk_diagnostics=False, output_layout="global", budget=False):
     """Run a configured forward integration: load → chunked forced steps → write restart.
 
     Components may be **injected** (the test path / a pre-building driver) or built from ``cfg``.
@@ -381,7 +383,13 @@ def run_from_config(cfg: RunConfig, *, mesh, part, sm=None, sop=None, forcing=No
     overwritten or auto-deleted (resume any of them directly via ``restart_in``); a
     ``restart.latest`` pointer (:func:`zarr_output.write_restart_latest`) always names the
     newest one. This is a SEPARATE, additive stream — the plain rolling ``checkpoint_every``
-    restart (if also set) is unaffected."""
+    restart (if also set) is unaffected.
+
+    ``cycle_start`` (OMIP forcing cycles, as fesom3-jax's tools/run_cycles.py): the state of
+    ``cfg.restart_in`` with the clock set back to step 0 (1 January of ``year``), the AB2 history,
+    the ice counters and the split-explicit rings carried on as in any restart. A restart written at another
+    dt (a cycle run at a smaller dt, or the cycle after it) re-bootstraps AB2 on the first step, as after a
+    ``dt_ramp``; a ``dt_ramp`` is refused (its step would restart the ramp)."""
     cfg.validate()
     _t_entry = time.perf_counter()          # progress prints are relative to entry, not node uptime
     # Working precision (fesom_jax.precision): "double" leaves every program as it was; "single" repeats FESOM2's
@@ -440,9 +448,9 @@ def run_from_config(cfg: RunConfig, *, mesh, part, sm=None, sop=None, forcing=No
         if cfg.ice is not None:
             raise ValueError("forcing: null cannot run sea ice — ice thermodynamics needs "
                              "atmospheric fluxes. Set `ice: null` too, or configure `forcing:`.")
-        if daily_out is not None or monthly_out is not None:
-            raise ValueError("forcing: null does not support daily/monthly mean-output "
-                             "streams; drop daily_out/monthly_out.")
+        if daily_out is not None or monthly_out is not None or yearly_out is not None:
+            raise ValueError("forcing: null does not support daily/monthly/yearly mean-output "
+                             "streams; drop daily_out/monthly_out/yearly_out.")
         if restart_archive_out is not None:
             raise ValueError("forcing: null does not support archival restarts; use the "
                              "plain restart_out.")
@@ -513,6 +521,7 @@ def run_from_config(cfg: RunConfig, *, mesh, part, sm=None, sop=None, forcing=No
         state0 = _rw.with_bgc_state(state0, _rw.cold_ic(mesh, cfg.recom), cfg.recom)
         if jax.process_index() == 0:
             print(f"[run] recom: cold-start BGC state from the {cfg.recom.ic_set} IC ({cfg.recom.ic_dir})", flush=True)
+    ab2_carried = True          # False only for a cycle start from a restart written at another dt
     if state0 is not None:
         state_p = shard_mesh.partition_state(state0, part)   # [P, Lmax] HOST
         folded_in = False
@@ -523,8 +532,22 @@ def run_from_config(cfg: RunConfig, *, mesh, part, sm=None, sop=None, forcing=No
             state_p = drop_carry(state_p)
         folded_in = True                                     # read_restart returns folded [P*Lmax]
         start_step = int(meta.get("step", start_step))
+        if cycle_start:
+            if cfg.dt_ramp:
+                raise ValueError("cycle_start with a dt_ramp: the ramp's step would count from the cycle start")
+            # the AB2 history was formed at the restart's dt: at another dt the first step re-bootstraps it
+            ab2_carried = float(meta.get("dt_stage", cfg.dt)) == float(cfg.dt)
+            if jax.process_index() == 0:
+                print(f"[run] cycle_start: the state of {cfg.restart_in} (step {start_step}, "
+                      f"{meta.get('calendar_date')}) with the clock at 1 January {year}, "
+                      + ("AB2 carried on" if ab2_carried else
+                         f"written at dt {meta.get('dt_stage')}, run at dt {cfg.dt}: AB2 re-bootstrapped"),
+                      flush=True)
+            start_step = 0
     else:
         raise ValueError("run_from_config: provide state0 (cold IC) or cfg.restart_in")
+    if cycle_start and state0 is not None:
+        raise ValueError("cycle_start needs cfg.restart_in, not a cold state0")
     # ice_ave_steps > 1: the ice counter, running means and held fluxes — from the restart when it
     # carries them (resume mid-cycle), else the upstream init values; None when ice_ave_steps == 1
     from .ice_step import init_ice_avg
@@ -613,7 +636,8 @@ def run_from_config(cfg: RunConfig, *, mesh, part, sm=None, sop=None, forcing=No
         raise ValueError("run_from_config: set cfg.n_steps or cfg.duration")
     cs = int(chunk_steps) if chunk_steps else max(1, n_steps)
     _archive_targets = set()
-    _restarted = state0 is None and cfg.restart_in is not None   # a restart never re-bootstraps AB2 at step 0
+    # a restart does not re-bootstrap AB2 at step 0, unless it is a cycle start from a restart written at another dt
+    _restarted = state0 is None and cfg.restart_in is not None and ab2_carried
     if unforced:
         # No forcing reader to roll and no calendar streams ⇒ no boundary splits; and the bare
         # runner has no folded-chaining/bootstrap plumbing, so an unforced run is ONE chunk
@@ -783,7 +807,47 @@ def run_from_config(cfg: RunConfig, *, mesh, part, sm=None, sop=None, forcing=No
     _out_q = _WriteQueue() if _output_async else None
     _rst_q = _WriteQueue() if _restart_async else None
 
+    # NaN below the bottom (and above the top in ice-shelf cavities) in the mean output, as fesom3-jax's stores (its
+    # fill value below the bottom). Not FESOM2's rule (b63573d3: the fill value wherever a period sum is zero, which
+    # also blanks open-water ice). Each 3-D node field takes the sharded mesh's layer or interface mask, a level slice
+    # that level of it; the 2-D surface fields (ssh, ice) keep every value.
+    def _wet_spec(name):
+        if name in ("temp", "salt", "u", "v"):
+            return "layer", None
+        if name == "w":
+            return "iface", None
+        if name in ("sst", "sss", "usurf", "vsurf"):
+            return "layer", 0
+        if name in ("temp100", "u100", "v100"):
+            return "layer", k100
+        if name in ("u500", "v500"):
+            return "layer", k500
+        return None
+
+    _wet_masks = {}
+
+    def _nan_below_bottom(fields_dict):
+        import jax.numpy as jnp
+        from .integrate_sharded import _fold
+        out = {}
+        for name, v in fields_dict.items():
+            spec = _wet_spec(name)
+            if spec is None:
+                out[name] = v
+                continue
+            if spec not in _wet_masks:
+                host = _fold(np.asarray(sm.fields[f"node_{spec[0]}_mask"]))      # [P*Lmax_nod, nl] bool
+                host = np.ascontiguousarray(host if spec[1] is None else host[:, spec[1]])
+                if host.shape != tuple(v.shape):
+                    raise ValueError(f"output {name}: wet mask {host.shape} != field {tuple(v.shape)}")
+                _wet_masks[spec] = (jax.make_array_from_callback(host.shape, v.sharding, lambda i, h=host: h[i])
+                                    if isinstance(v, jax.Array) else host)
+            m = _wet_masks[spec]
+            out[name] = jnp.where(m, v, jnp.nan) if isinstance(v, jax.Array) else np.where(m, v, np.nan)
+        return out
+
     def _emit_ushow(path, fields_dict, attrs, time_days=None):
+        fields_dict = _nan_below_bottom(fields_dict)
         if _out_q is None:
             return _emit_now(path, fields_dict, attrs, time_days)
         _out_q.submit(_emit_now, path, fields_dict, attrs, time_days)
@@ -866,6 +930,27 @@ def run_from_config(cfg: RunConfig, *, mesh, part, sm=None, sop=None, forcing=No
         streams.append(_MeanStream(("temp", "salt", "u", "v", "ssh", "a_ice", "m_ice") + _diag_names + _bgc_names,
                                    _monthly_key, _write_monthly, monthly_start_step))
         out_sample_specs.append(_monthly_fields)
+
+    if yearly_out is not None:
+        # the OMIP cycles' output (fesom3-jax experiments/omip_core2/namelist.io.yearly: the same 11 fields).
+        # Chunks never straddle a year (the forcing split), so no extra boundaries are needed.
+        def _yearly_fields(s):
+            return {"temp": s.T, "salt": s.S, "u": s.uvnode[:, :, 0], "v": s.uvnode[:, :, 1], "w": s.w,
+                    "ssh": s.eta_n, "sst": s.T[:, 0], "sss": s.S[:, 0],
+                    "a_ice": s.a_ice, "m_ice": s.m_ice, "m_snow": s.m_snow}
+
+        def _write_yearly(key, mean, count):
+            (yr,) = key
+            _emit_ushow(f"{yearly_out}/{yr:04d}", mean,
+                        {"calendar_year": f"{yr:04d}", "n_samples": int(count)},
+                        time_days=ushow_output.cf_days(datetime.date(yr, 7, 2)))   # mid-year stamp
+
+        def _yearly_key(step):
+            return (int(_chunk_dates(year, cfg.dt, step, 1, cfg.dt_ramp)[0][0]),)
+
+        streams.append(_MeanStream(("temp", "salt", "u", "v", "w", "ssh", "sst", "sss", "a_ice", "m_ice", "m_snow"),
+                                   _yearly_key, _write_yearly, yearly_start_step))
+        out_sample_specs.append(_yearly_fields)
 
     # The ONE sample_fn threaded into the chunk scan = union of active streams' fields, summed each step.
     # Built ONCE (stable id ⇒ the reuse-executable cache stays warm). None ⇒ no output ⇒ the scan returns
@@ -1019,7 +1104,7 @@ def run_from_config(cfg: RunConfig, *, mesh, part, sm=None, sop=None, forcing=No
         if chunk_diagnostics:
             import jax.numpy as jnp
             from .diagnostics import state_diagnostics
-            d = state_diagnostics(state_p)               # COLLECTIVE (all ranks must call) ...
+            d = state_diagnostics(state_p, wet=state_p.hnode > 0)   # COLLECTIVE (all ranks must call) ...
             # per-level max|T| (gather-free: reduce the sharded node axis, keep the vertical axis ⇒
             # a replicated (nl,) vector) ⇒ WHICH level the tracer overshoot lives on (surface k≈0 ⇒
             # forcing/KPP-BL/advection; deep ⇒ convection or a zstar layer-thickness collapse). Plus
