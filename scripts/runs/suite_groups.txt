@@ -260,3 +260,15 @@ sharding_slow scripts/tests/test_cbar_ice_sharded_fd.py
 # Partial bottom cells (2026-11-26, plan 20261125-fesom-jax-partial-cells): pi + CORE2 steps; sharded on 2 fake devices
 core2 fesom_jax/tests/test_partial_cells.py
 sharding fesom_jax/tests/test_partial_cells_sharded.py
+sharding fesom_jax/tests/test_recom_sharded_fork.py
+unit fesom_jax/tests/test_recom_layout.py
+unit fesom_jax/tests/test_recom_sms_fork.py
+ci fesom_jax/tests/test_recom_fork_options.py
+ci fesom_jax/tests/test_forcing_year_roll.py
+unit fesom_jax/tests/test_recom_sinking_fork.py
+unit fesom_jax/tests/test_recom_stage3_fork.py
+unit fesom_jax/tests/test_recom_spectral_light.py
+unit fesom_jax/tests/test_recom_spectral_wiring.py
+core2 fesom_jax/tests/test_recom_step_fork.py
+unit fesom_jax/tests/test_recom_grad_fork.py
+unit fesom_jax/tests/test_repeat_year.py

@@ -668,7 +668,7 @@ def run_from_config(cfg: RunConfig, *, mesh, part, sm=None, sop=None, forcing=No
     _fstatic = None if unforced else forcing.static
     if _recom_full and _fstatic is not None:       # full REcoM's per-run node constants (fesom_jax.recom.wiring)
         from .recom import wiring as _rw
-        _fstatic = _rw.with_recom_static(_fstatic, mesh)
+        _fstatic = _rw.with_recom_static(_fstatic, mesh, cfg.recom)
     if cfg.cavity is not None and _fstatic is not None:
         from . import cavity as _cav
         _fstatic = _cav.with_cavity_static(_fstatic, mesh)

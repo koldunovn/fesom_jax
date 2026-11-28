@@ -299,6 +299,42 @@ def _free(tree) -> None:
     jax.tree.map(lambda x: x.delete() if hasattr(x, "delete") and id(x) not in _KEPT else None, tree)
 
 
+def _placer(like):
+    """``put(tree)``: a host pytree onto the devices with the layout of ``like`` (the carry the walk started from).
+
+    A bare ``jax.device_put(host_tree)`` commits every leaf, whole, to the default device; a sharded chunk then
+    reshards it inside the call. For the sharded CORE2 carry (about 6 GB) that put the boundary state, the
+    cotangent and the rebuilt span's start on GPU 0 in full: GPU 0 peaked 18 GiB above the other three (plan
+    20261105, 28956141: 65.6 against 48.0 GiB). With ``like``'s shardings each device receives only its own
+    lanes. A tree without per-leaf shardings (host numpy), a single-device one, or a tree of another structure
+    falls back to ``jax.device_put`` as before, so the single-device walk is unchanged. ``float0`` leaves (the
+    cotangent of an integer field) are put as they are."""
+    leaves, treedef = jax.tree.flatten(like)
+    shs = [getattr(x, "sharding", None) for x in leaves]
+    if (not leaves or any(sh is None for sh in shs)
+            or all(isinstance(sh, jax.sharding.SingleDeviceSharding) for sh in shs)):
+        return jax.device_put
+
+    def put(tree):
+        t_leaves, t_def = jax.tree.flatten(tree)
+        if t_def != treedef:
+            return jax.device_put(tree)
+        return jax.tree.unflatten(treedef, [
+            jax.device_put(x) if getattr(x, "dtype", None) == jax.dtypes.float0 else jax.device_put(x, sh)
+            for x, sh in zip(t_leaves, shs)])
+    return put
+
+
+def _walk_place(chunk_fn, like):
+    """The host-to-device put of a chunked walk: the chunk program's own :attr:`ChunkProgram.place` when it has one,
+    else :func:`_placer` with the layout of ``like`` (the carry the walk starts from), which is ``jax.device_put``
+    for a host or single-device carry. The first is main's fix, the second the REcoM-spectral branch's fix for the
+    same problem (a host tree put whole onto GPU 0) for chunk functions without ``place``."""
+    if getattr(chunk_fn, "place", None) is not None:
+        return functools.partial(_place, chunk_fn)
+    return _placer(like)
+
+
 def _add_grads(a, b):
     """``a + b`` leaf by leaf; ``float0`` leaves (the cotangent of an integer parameter, which
     supports no arithmetic) pass through."""
@@ -534,7 +570,7 @@ def chunked_grad(chunk_fn: Callable[[Any, Any, Any], Any], params, *,
     free = _free if free_xs else (lambda _t: None)
     fwd_chunk = _jitted_forward(chunk_fn)
     bwd_chunk = _jitted_backward(chunk_fn)
-    place = functools.partial(_place, chunk_fn)
+    place = _walk_place(chunk_fn, init_state)
 
     # --- forward, boundaries to the host ------------------------------------
     ta = time.time()
@@ -699,7 +735,7 @@ def chunked_grad_multi(chunk_fn: Callable[[Any, Any, Any], Any], params, *,
     free = _free if free_xs else (lambda _t: None)
     fwd_chunk = _jitted_forward(chunk_fn)
     bwd_chunk = _jitted_backward(chunk_fn)
-    place = functools.partial(_place, chunk_fn)
+    place = _walk_place(chunk_fn, init_state)
 
     # --- forward, boundaries to the host (once for all costs) ------------------
     ta = time.time()

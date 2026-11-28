@@ -11287,3 +11287,194 @@ FESOM2's `oce_ale.F90` (`init_bottom_elem_thickness` / `init_bottom_node_thickne
    where an expression sits inside a call; check it by comparing the lowered text with the base commit, not by
    reading the diff. (`test_dp_lock` itself also fails on main, whose hashes no longer match the lock written at
    bdeb99e; that is not from this branch.)
+
+### 2026-10-28 (branch recom-spectral, lane E) — a fork's physics is its FESOM2 base: three silent differences behind one 1e-3 gate miss
+
+The spectral REcoM fork (`sveta-loza/fesom2`, merge base with upstream cda35117 of 2025-10-09) reproduces 692f804's
+sources and sinks and sinking to 1e-13, yet the connected tracer loop missed by 1e-3..5e-2 rel — and the per-tracer
+terms matched to 1e-16, so the miss was in the host model, not in REcoM. Staging the dumps (`tra_adv.del_ttf`,
+`tra_redi`, `tra_tstar`, `tra_impl`) against the JAX pieces one at a time found three causes, none visible from the
+REcoM code: (1) the fork's `namelist.tra` asks for `tra_adv_ph/pv = 1., 1.` while the JAX MFCT/QR4C kernels are the
+`0., 1.` reconstruction (a `TracerConfig` validator, not a switch) — rerun the twin with `0., 1.`; (2) the fork's FCT
+limiter normalizes its bounds without the layer thickness (FESOM2 added `/hnode` on 2025-10-29 and `/hnode_new` on
+2026-03-03): 3.6e-4 rel on T, now `zalesak_limit(legacy_bounds=True)` / `step(legacy_fct_bounds=True)`; (3) the
+fork's run read the element levels its own partitioner wrote (`elvls.out`), which differ from the repo's committed
+file at three polar elements: 2.6e-5 rel at the eleven nodes around them, and the dumped `mesh.nlevels` says so
+directly. Rules: (a) for a twin from another FESOM2 revision, diff the ADVECTION and LIMITER sources against the
+revision the port follows (`git diff <ref> -- src/oce_adv_tra_*.F90` after normalizing `mesh%`/`partit%`), not only
+the BGC; the fixes with a date (#944, 18346243, 9afdae7b, #1116) each want a `legacy_*` flag, default off;
+(b) gate the host's own T first (`tra_tstar.tr1`): it has no BGC terms, so a miss there is the host's; (c) compare
+the dumped `mesh.nlevels`/`nlevels_nod2D` with the JAX bundle before anything else — a level mismatch looks like an
+advection bug at the bottom of a few columns; (d) a near-zero tracer (DetN at 1e-14 in the IC) has a meaningless
+relative error; rank the misses by the error over the step's own change instead.
+
+### 2026-10-28 (branch recom-spectral, lanes E/L) — a whole-array `any(...)` reset is physics too, and it fires on day 7
+
+REcoM's ballasting ends with `if (any(scaling_density1_3D(:,:) <= tiny)) scaling_density1_3D(:,:) = 1.0_WP`
+(recom_sinking.F90, upstream d5f9f8ac 2024-05-30, the fork K:858-861): one layer anywhere on the rank whose detritus is
+lighter than the in-situ seawater (`rho_POC = rho_PON = 1033 kg m-3`, the deep ocean is denser) switches the density
+scaling off for every node and layer of that rank for that tracer's call. The port had read it as a guard and left it
+out (the docstring said "no positivity guard"); the gates at steps 1, 2, 3, 17 of a January start never trigger it, step
+224 (day 7) does, with `scaling_density` off by a factor 8 everywhere. Lessons: (a) an `any`/`all` over a whole array
+followed by a whole-array assignment is a global (rank-wide) branch, not a per-cell guard; port it as a reduction + a
+`where`, and say which domain the reduction runs over (here the rank: owned + halo, including the stale entries below
+the bottom, which is why the very first call of a run also resets); (b) gate at a step late enough for the slow
+quantities (particle composition at depth) to have moved: steps 1-17 see the IC, day 7 sees the model.
+
+### 2026-10-28 (branch recom-spectral, lane W) — the IC file a run reads is not the one its namelist names
+
+The fork's cold start of DIC was off by 3 % against the twin while the five other file-initialised tracers matched to
+1e-12: the fork's `oce_setup_step.F90` overrides `filelist(5)` (the DIC entry of FESOM's hard-wired `idlist` order)
+with the GLODAP preindustrial file whenever REcoM's `DIC_PI` is on, and `DIC_PI` defaults to on. `namelist.tra`'s
+`tco2_5deg.nc` is never opened. Upstream FESOM2 has dropped that override by e96a2b13 (the 692f804 reference), so the
+port keys it on the fork flavour. Lessons: (a) gate the cold start against the twin's own `recom_in` at step 1 before
+any step gate: it is one load, and it catches every "the model reads something else" surprise at once; (b) grep the
+host model for every REcoM switch the port lists as "no effect" (`NO_EFFECT`): `DIC_PI` was there because REcoM's
+own sources never read it, but FESOM's setup does.
+
+### 2026-10-28 (branch recom-spectral, lane W) — a cached per-node IC is tied to the level structure it was built on
+
+The first JAX spectral run went non-finite after 960 steps in T, S and velocity, not only in the BGC. The spectral
+code was innocent: the same config on the packaged pi mesh is finite after 32 steps, and the 692f804 config on the
+rebuilt fork bundle is not. The bundle has three polar elements with deeper levels than the repo's (the fork's own
+`elvls.out`), and the packaged `T_ic.npy`/`S_ic.npy` cache has zeros in exactly those layers: three cells of 0 degC,
+0 psu at 500 m. Rules: (a) a cached IC (`fesom_jax/data/ic_pi`, `$FESOM_IC_DIR`) belongs to one `nlevels` per node;
+rebuild it (`phc_ic.build_and_cache_ic`) whenever the bundle's levels change, and check `S[wet] > 0` before a run;
+(b) when a long run ends non-finite everywhere, bisect by configuration pairs with 32-step runs (A on mesh 1, A on
+mesh 2, B on mesh 2) before reading any code: three jobs, ten minutes.
+
+### 2026-10-29 (branch recom-spectral, lane W) — a twin's first three hours are not its physics: the host model's cold-start bugs are in the dumps too
+
+The fork's full-step gate (G4b) first came out at a physics floor of 3.5e-3 on T after one step, 1000x worse than any
+BGC gate, on a pair whose namelists matched as far as the fork's FESOM2 base allows. `scripts/recom/physics_floor.py`
+(now with `--mesh`, `--legacy`, `--no-recom`) put it in one line: the twin's `recom_in.u_wind` differed from the JAX
+wind by 70 % while shortwave and pressure agreed to 1e-14. On a rotated grid FESOM2 rotates the wind interpolation
+coefficients only when it refreshes them, and the cold start never refreshes inside the first forcing window, so the
+first three hours of every cold-started run of the fork's base push the ocean and the ice with winds in the
+geographic frame (upstream fix 66658357, 2026-05-25, after the fork's base cda35117). fesom-jax rotates always.
+Cherry-picking the fix into the twin's dump branch (63283bc9 there) brought the floor to 5.4e-5 (T), 1.6e-5 (S),
+3.2e-4 (a_ice); every BGC tracer is below the T floor. The 692f804 pair sits at 4.1e-8 because its base has the
+fix. Lessons: (a) before reading a single BGC number of a full-step gate, print the floor script's forcing rows:
+a forcing field that disagrees at step 1 is a host-model bug or convention, never a port error, and it is the only
+thing that can make every tracer miss by the same amount; (b) a twin built from an older host base reproduces that
+base's cold-start bugs in its dumps; fixing them in the twin (a cherry-pick with `-x`, recorded in the run's
+`seg_1.info` by its git SHA) is legitimate as long as the fix is upstream's and the plan says so; (c) when the
+host base has no namelist keys for a parameterisation the port implements (the fork's `oce_dyn` has no
+`scaling_GMzexp`, `scaling_ODM95`, `Redi_Ktaper`: its GM/Redi is the FESOM 1.4-style `init_Redi_GM`), switch it off
+on both sides for the gate rather than approximate it; a G4b tests the BGC coupling through the transport, not GM.
+
+### 2026-10-29 (branch recom-spectral, lane W) — a per-rank `any` is partition-dependent physics; a dead parameter is not a plumbing bug; `sqrt(0)` in a dark cell is the adjoint's nan
+
+Three findings from the spectral fork's sharded and gradient gates, one afternoon.
+
+1. **The whole-array ballast reset's domain.** The 4-device run equalled the dense run to 1e-14 in the physics and
+   1e-13 in every non-sinking tracer, and differed by 2.6e-2 in DetC and 2.3e-2 in DetSi after two steps from a grown
+   state. Not round-off: REcoM's `if (any(scaling_density <= tiny)) scaling_density = 1` runs over the rank's array,
+   and the port mirrored it as a per-device `any`, so four devices reproduce a four-rank Fortran and one device a
+   one-rank Fortran, which legitimately differ. The reset now reduces over the whole mesh through the step's global
+   sum (`sinking.ballast(reduce_sum=)`, threaded from `full_bgc_step` through `recom_stage3` and the tracer loop):
+   fesom-jax reproduces the one-rank twins every gate uses and is device-count independent, a stated deviation
+   from Fortran's rank dependence. Lesson: any reduction over "the rank's array" in the host model is physics that
+   changes with the partition; port it over the mesh and say so, never per device. My first reading, a `<= tiny`
+   branch flip on round-off at the floor, was wrong: the differences were in cells far above the floor, which the
+   per-tracer table with `max|dense|` showed at once. Print that column before explaining anything.
+2. **Dead parameters.** The fork's 4-PFT build takes the photosynthesis maximum from its `Temp_*` functions
+   (`exp(ord + expon * T)`), not `P_cm * arrFunc`, and the spectral growth uses the band absorption `alpha_I`, not
+   `alfa`: `P_cm`, `P_cm_c`, `P_cm_d`, `alfa*` have exactly zero finite differences in that build. A zero adjoint
+   next to a nan one is not a threading bug (a parameter that never enters gives a symbolic zero, a parameter that
+   enters through a broken path gives nan); check the one-step finite differences of every parameter first, they
+   cost one forward each. The fork's G6 gate differentiates `expon_phy`, `expon_cocco`, `graz_max`, `rho_N`,
+   `deg_Chl`, `cdomcoeff`.
+3. **`jnp.sqrt` of a product that is exactly zero.** The geometric-mean irradiance of the 3-stream solver,
+   `sqrt(Etop * Ebot)`, is 0 in every dark cell (night, under ice, below the euphotic depth); its derivative is
+   infinite there and the backward pass multiplies it by a zero cotangent: nan in every parameter whose path
+   crosses the light, including `graz_max` and `rho_N` through the state. `jax_debug_nans` on a one-step cost,
+   un-jitted, names the line (`spectral.py:494`). The fix is the forward-identical double `where`
+   (`_safe_sqrt`), as `ice.py` does for the EVP delta; `jnp.maximum(x, tiny)` would have moved the light gate.
+
+### 2026-11-01 (branch recom-spectral, lane W) — a diagnostic sum and a half-filled month can look like a model bias; an XLA CPU crash is not the merge
+
+1. **Count the same groups before reading an NPP gap.** The Fortran spectral runs write `NPPn`, `NPPd`, `NPPp` and
+   no `NPPc`; fesom-jax's `npp` is all four groups. The physics-matched CORE2 pair (kdind15wjp vs jaxphys) agreed to
+   4-6 digits in Chl, pCO2, SST, ice and every inventory and differed by a steady +3.9 % in NPP from January: the
+   coccolithophores, not the port. Chl matching while NPP does not is the tell. The cold comparison against kdind15
+   was understated by the same share ("17 %" was ~20 % group for group, `docs/recom/FORTRAN_JAX_DIFFERENCES.md`).
+2. **A month two segments split.** A 5840-step half year ends 1.5 days into July; each segment writes its own July
+   mean (`n_samples` 48 and 944) and `link_monthly.sh` linked the first, so every July was a 1.5-day mean and showed
+   as a one-month blip (CO2-flux pattern correlation 0.86 between months at 1.000). Check `n_samples` in a monthly
+   store's attributes before reading one month; `link_monthly.sh` now merges split months (`merge_monthly.py`).
+3. **`test_recom_sharded_fork.py` aborts intermittently in XLA's CPU fake-device all-gather** (a segfault in the
+   merge suite, job 48627319_4; `rendezvous.h:355 Check failed: state.use_count() == num_threads` in 2 of 4 reruns
+   on the unmerged branch, jobs 48635024/48635030; the merge branch passed 4 of 4, 48635023/27/29/31). Same env,
+   same test, both branches: a jaxlib CPU collectives race, not a regression; every completed run agrees to 5e-15.
+   Rerun before bisecting a merge on a crash in `integrate_sharded`.
+
+### 2026-11-12 (branch recom-spectral, the CORE2 REcoM gradient) — memory on one GPU, an OOM that hangs, and the step's own remat
+
+1. **The CORE2 REcoM gradient does not fit one A100 80GB even for one day.** XLA asks 187 GiB for a 1-day window
+   (48971904), 104 GiB with `remat_blocks` (48972387), 89 GiB with the one-tracer BGC layout too (48972388); its floor
+   for the program is 51-66 GiB, and a stored CORE2 state with 37 tracers is about 12 GiB. Sharded over four GPUs with the
+   chunk boundaries on the host (`scripts/recom/core2_bgc_adj.py`: `adjoint_sharded` + `adjoint.chunked_grad_multi`) it
+   fits with `remat_blocks`, `FESOM_BGC_LAYOUT=loop` and 2-step chunks: 64.7 / 45.9 GiB per GPU (49013169), FD ratios
+   0.9999 / 0.9997 (49013205). The first GPU carries more than the others (the cost reduction and the replicated inputs).
+2. **An OOM on one device of a sharded program can hang the job instead of ending it.** With 4-step chunks GPU 0 ran
+   out of memory in the reverse (49013168, 14:19) and the other three ranks waited in XLA's collective rendezvous
+   (`rendezvous.cc:116 ... Acquire clique`) until the job was cancelled an hour later; nothing reached the end of the
+   log. A sharded gradient whose log stops after an allocator summary is dead: cancel it.
+3. **The sharded adjoint split REcoM's per-step calendar scalars like node fields.** `daynew` and `ndpyr` are `[K]`,
+   not `[K, nod]`; `adjoint_sharded.make_chunk_fn` built every forcing spec as `P(None, 'p')` and shard_map refused
+   (49007970). The production fold (`integrate_sharded._fold_forcing_seq`) already replicates
+   `surface_forcing.STEP_SCALARS`; the adjoint chunk now uses the same list (`_forcing_spec`).
+
+### 2026-11-13 (branch recom-spectral, the CORE2 REcoM gradient) — a tracer at zero breaks the gradient; the guard must sit at the noise level
+
+1. **Every CORE2 REcoM gradient failure found so far is a tracer at zero, not a process.** The bursts in the reverse
+   field sit in second-class detritus, Zoo2 and Het at round-off in the gyres (January and July), and in DIN at
+   -9e-4 to 2e-3 at 100 m in the Kuroshio, where it changes sign every few steps next to a front of 11 (July). Holding
+   those cells out of the derivative (`FESOM_RECOM_GRAD_FREEZE_EXTINCT` / `FESOM_RECOM_GRAD_FREEZE_TRACERS`, entries
+   `NAME:THR` for a per-tracer threshold) makes 10 days January and 5 days July pass (adjoint/FD 0.9996-1.0004; jobs
+   49015526, 49015879). Find the tracer's VALUE at the trace's peak before blaming the term: the July peak looked like a
+   transport problem in a healthy tracer until the column dump (49015775) showed DIN at zero.
+2. **The threshold must be the tracer's noise level, not a "small" ecological value.** `DIN:1e-2` cured the growth
+   but cut a real dependence (adjoint/FD 1.134 / 0.842, expon_phy and rho_N off by a factor of 2; 49015878);
+   `DIN:1e-3` passed. Check a guard with the FD, not only with the size of the reverse field.
+3. **Cutting the advection limiter's derivative is not a diagnostic for a transport-side burst.** With
+   `AdjointConfig(freeze_fct_limiter=True)` or `freeze_advection=True` the reverse field grows x1e5 per 0.6 day in a
+   new place (DetCalc, Gulf Stream; 49015771-72, adjoint/FD 1e26): the limited flux's derivative keeps the BGC
+   adjoint stable, like the stabilising loops in `adjoint_stab`'s physics table. `core2_bgc_adj.py --adjoint-freeze`
+   exposes the flags for such tests.
+
+### 2026-11-13 (branch recom-spectral, the CORE2 REcoM gradient on Levante) — floor cells, and a host state put whole on GPU 0
+
+1. **A phytoplankton type held on its clip floor breaks the gradient like a tracer at zero.** In the 30-day January
+   window the reverse field grew to 1e8 at node 88529 (South Atlantic gyre), where the diatoms sit on their floors all
+   month (DiaChl 1.0e-5 = tiny_chl, DiaN 2.4e-6 = tiny_N_d; column dump 28961588). Not negative, not in the near-zero
+   list, and DIN there (3.5e-3) above its 1e-3 threshold. Freezing each type's N/C/Chl/Si together where its N is
+   below 10 x its own floor, and any negative tracer (`FESOM_RECOM_GRAD_FREEZE_FLOOR=10`), gave adjoint/FD 1.0017 /
+   0.9991 (28962889) against -491 / 15.4 (28956143). Scale a guard by the model's own floor, not by an absolute value.
+2. **`jax.device_put(host_tree)` with no target commits the whole tree to device 0, and a sharded jit then reshards
+   it.** The chunked adjoint put each host boundary, cotangent and span start back that way, so GPU 0 held three full
+   copies of the about 6 GB folded CORE2 carry: 65.6 GiB against 48.0 on the other GPUs (28956141). Putting them with
+   the carry's own shardings (`adjoint._placer`) balanced the peaks (48.7 / 48.3, 28972681; dJ/dlog p within 4e-7,
+   the round-off of a different program) and freed the room for the fast `major` BGC layout: reverse 423 s against
+   865 for a CORE2 day, peaks 57.4 GiB (28972957). Without block remat neither layout fits (65-70 GiB single
+   allocations, 28972958-59). In a sharded loop, read every peak per device: an imbalance points at an unsharded put.
+
+### 2026-11-24 (branch recom-spectral, the CORE2 REcoM gradient) — a forcing reader that clamps instead of failing: two weeks of gradient windows ran under one frozen record
+
+1. **The JRA reader holds one year and clamps outside it.** `jra55._Field` shifts the file's time axis to the year
+   the reader was opened for, and `_getcoeffld` returns the first or last record for a date before or after it
+   ("no extrapolation", as the C). `run.py` rolls the reader with `reopen_year` at every year change. The REcoM
+   gradient, horizon and column-dump drivers built the forcing for `--year` (the run's start year, 1998) and stepped
+   restarts dated 2000, so every step of every window got the 31 December record: no diurnal cycle, no season, a
+   southern midsummer noon over the Pacific sector for 60 days. Nothing failed. The costs were finite and stable, the
+   1-day checks on a 1998 restart were right, and the adjoint agreed with finite differences of the same wrong forward.
+2. **It showed only in the state, not in the gradient diagnostics.** The reverse traces gave sites; the column dumps
+   were read for near-zero tracers and mask switches, tracer by tracer. T, S and ice were in every dump and nobody
+   printed them. The July dump 29232468 did: the Ross Sea ice-free at 7.9 C in August, Hudson Strait freezing, the
+   East Australian Current at 28.6 C. Read the physical state of a burst site before its tracers, and check that a
+   forward driver written beside the run driver reproduces a few days of the run driver's state (a restart-to-restart
+   comparison) before tuning anything on it.
+3. **Fix at the trap, not at the callers.** `SurfaceForcing.step_forcing` now rolls the reader to the date's year
+   (4abe9b0; a no-op for the run driver). A silent clamp on an out-of-range date is the hazard; a reader asked for
+   another year should serve it or raise.

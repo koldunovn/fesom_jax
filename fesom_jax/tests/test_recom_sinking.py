@@ -20,6 +20,7 @@ prints the G3 table.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -504,3 +505,243 @@ def _table():
 
 if __name__ == "__main__":
     _table()
+
+
+def test_fork_cfl_cap_experiment_switch(toy, monkeypatch):
+    """FESOM_RECOM_FORK_SINK_CFL=1 (plan 20261105 Phase 1) gives the spectral fork the upstream CFL cap; unset, the
+    fork stays uncapped and its traced program is unchanged."""
+    sw, p, geom, bgc, temp, salt, decay, benthos = toy
+    fork = dataclasses.replace(sw, spectral_fork=True)
+    ctx = S.loop_context(temp, salt, geom)
+    bal = S.ballast(*S.particle_densities(bgc, geom.nlev, p), ctx.rho_seawater, ctx.visc, geom.nlev, p)
+    dt = 2700.0 * 40
+    monkeypatch.delenv("FESOM_RECOM_FORK_SINK_CFL", raising=False)
+    w_free = np.asarray(S.sinking_velocity(1025, bal, geom, dt, p, fork))
+    jx = str(jax.make_jaxpr(lambda b: S.sinking_velocity(1025, b, geom, dt, p, fork))(bal))
+    monkeypatch.setenv("FESOM_RECOM_FORK_SINK_CFL", "0")
+    assert str(jax.make_jaxpr(lambda b: S.sinking_velocity(1025, b, geom, dt, p, fork))(bal)) == jx
+    monkeypatch.setenv("FESOM_RECOM_FORK_SINK_CFL", "1")
+    w = np.asarray(S.sinking_velocity(1025, bal, geom, dt, p, fork))
+    np.testing.assert_array_equal(w, np.asarray(S.sinking_velocity(1025, bal, geom, dt, p, sw)))
+    assert np.any(np.abs(w) < np.abs(w_free))
+
+
+def test_sink_dst3_sign_and_upwind_grad_switches(toy, monkeypatch):
+    """FESOM_RECOM_SINK_DST3_SIGN=mitgcm flips the downward DST3 correction (a forward change, still mass conserving);
+    FESOM_RECOM_SINK_GRAD=upwind leaves the forward flux unchanged and gives the derivative of upwind sinking. Unset
+    or set to anything else, the traced program is unchanged (plan 20261105, sign audit 2026-11-11)."""
+    sw, p, geom, bgc, temp, salt, decay, benthos = toy
+    ctx = S.loop_context(temp, salt, geom)
+    bal = S.ballast(*S.particle_densities(bgc, geom.nlev, p), ctx.rho_seawater, ctx.visc, geom.nlev, p)
+    dt = 2700.0
+    w = S.sinking_velocity(1025, bal, geom, dt, p, sw)
+    v = bgc[..., T.SLOT[1025]]
+    f = lambda x: S.ver_sinking_recom(1025, x, w, geom, dt, p)
+    for name in ("FESOM_RECOM_SINK_DST3_SIGN", "FESOM_RECOM_SINK_GRAD"):
+        monkeypatch.delenv(name, raising=False)
+    jx = str(jax.make_jaxpr(f)(v))
+    base = np.asarray(f(v))
+    monkeypatch.setenv("FESOM_RECOM_SINK_DST3_SIGN", "fortran")
+    monkeypatch.setenv("FESOM_RECOM_SINK_GRAD", "full")
+    assert str(jax.make_jaxpr(f)(v)) == jx
+    monkeypatch.setenv("FESOM_RECOM_SINK_GRAD", "upwind")
+    np.testing.assert_array_equal(np.asarray(f(v)), base)
+    # the upwind tangent is linear in the tracer: it does not depend on the state it is taken at; the limited one does
+    t = jnp.asarray(np.random.default_rng(1).normal(size=v.shape))
+    other = jnp.asarray(np.random.default_rng(2).uniform(0.0, 2.0, size=v.shape)) * jnp.mean(v)   # an unrelated column
+    tan = lambda at: np.asarray(jax.jvp(f, (at,), (t,))[1])
+    np.testing.assert_allclose(tan(other), tan(v), rtol=1e-12, atol=1e-18)
+    monkeypatch.setenv("FESOM_RECOM_SINK_GRAD", "full")
+    assert not np.allclose(tan(other), tan(v), rtol=1e-6)
+    monkeypatch.delenv("FESOM_RECOM_SINK_GRAD")
+    monkeypatch.setenv("FESOM_RECOM_SINK_DST3_SIGN", "mitgcm")
+    flipped = np.asarray(f(v))
+    assert np.any(flipped != base)
+    vol = np.asarray(geom.hnode_new) * np.asarray(S._wet_areasvol(geom, np.arange(v.shape[1])[None, :] < np.asarray(geom.nlev)[:, None]))
+    scale = np.abs(base * vol).sum(axis=1).max()   # the sinking only moves tracer within a column: totals stay at round-off
+    np.testing.assert_allclose((flipped * vol).sum(axis=1), (base * vol).sum(axis=1), rtol=0, atol=1e-12 * scale)
+
+
+def test_freeze_sink_rho_gradient_switch(monkeypatch):
+    """FESOM_RECOM_GRAD_FREEZE_SINK_RHO=<thr> (plan 20261105, 2026-11-26): the particle density keeps its value and
+    loses its derivative where the floored detritus sum is below thr (``inf``: everywhere); cells above keep the full
+    derivative; unset, the traced program is unchanged."""
+    _, p = _params()
+    nlev = jnp.asarray([3])
+    # level 0 rich (sum 0.14), level 1 near zero with a negative DetSi (sum about 1.2e-5), level 2 in between (2e-3)
+    cols = [jnp.asarray([[v0, v1, v2]]) for v0, v1, v2 in
+            ((1e-1, 8.8e-6, 1e-3), (2e-2, 1.0e-6, 2e-4), (1e-2, -3e-6, 5e-4), (1e-2, 2.2e-6, 3e-4))]
+    f = lambda c, n, s, k: S.get_particle_density(c, n, s, k, nlev, p)
+    jac = lambda: np.stack([np.diagonal(np.asarray(j)[0, :, 0, :])               # d rho[k] / d x_i[k], [tracer, level]
+                            for j in jax.jacrev(f, argnums=(0, 1, 2, 3))(*cols)])
+    monkeypatch.delenv("FESOM_RECOM_GRAD_FREEZE_SINK_RHO", raising=False)
+    jx = str(jax.make_jaxpr(f)(*cols))
+    base, j0 = np.asarray(f(*cols)), jac()
+    assert np.abs(j0[3, 1]) > 1e7 > 1e5 > np.abs(j0[3, 0])          # the 1 / aux derivative in the near-zero cell
+    assert j0[2, 1] == 0.0                                         # the negative DetSi sits on its floor
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_SINK_RHO", "1e-3")
+    np.testing.assert_array_equal(np.asarray(f(*cols)), base)
+    j1 = jac()
+    np.testing.assert_array_equal(j1[:, 1], 0.0)
+    np.testing.assert_array_equal(j1[:, [0, 2]], j0[:, [0, 2]])
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_SINK_RHO", "inf")
+    np.testing.assert_array_equal(np.asarray(f(*cols)), base)
+    np.testing.assert_array_equal(jac(), 0.0)
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_SINK_RHO", "")       # empty = unset
+    assert str(jax.make_jaxpr(f)(*cols)) == jx
+
+
+def test_freeze_extinct_gradient_switch(monkeypatch):
+    """FESOM_RECOM_GRAD_FREEZE_EXTINCT=<thr> (plan 20261105, 2026-11-11): the Zoo2 tracers below thr keep their
+    values and lose their derivative; other tracers and larger values are untouched; unset, nothing is traced."""
+    from types import SimpleNamespace
+    from fesom_jax.recom import wiring as W
+    lay = SimpleNamespace(names=("DIN", "Zoo2N", "DetZ2C", "PhyN"))
+    X = jnp.asarray([[[1.0, 1e-12, 1e-3, 1e-12], [2.0, 5e-9, -1e-16, 0.3]]])     # (node, level, tracer)
+    monkeypatch.delenv("FESOM_RECOM_GRAD_FREEZE_EXTINCT", raising=False)
+    assert W._freeze_extinct(X, lay) is X
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_EXTINCT", "1e-6")
+    np.testing.assert_array_equal(np.asarray(W._freeze_extinct(X, lay)), np.asarray(X))
+    g = np.asarray(jax.grad(lambda x: jnp.sum(W._freeze_extinct(x, lay) ** 2 / 2))(X))
+    frozen = np.array([[[0, 1, 0, 0], [0, 1, 1, 0]]], bool)
+    np.testing.assert_array_equal(g[frozen], 0.0)
+    np.testing.assert_array_equal(g[~frozen], np.asarray(X)[~frozen])
+    assert W._freeze_extinct(None, lay) is None
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_TRACERS", "PhyN")         # an explicit list replaces the Zoo2 set
+    g = np.asarray(jax.grad(lambda x: jnp.sum(W._freeze_extinct(x, lay) ** 2 / 2))(X))
+    frozen = np.array([[[0, 0, 0, 1], [0, 0, 0, 0]]], bool)
+    np.testing.assert_array_equal(g[frozen], 0.0)
+    np.testing.assert_array_equal(g[~frozen], np.asarray(X)[~frozen])
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_TRACERS", "Zoo2N,DIN:1.5")   # NAME:THR, its own threshold
+    g = np.asarray(jax.grad(lambda x: jnp.sum(W._freeze_extinct(x, lay) ** 2 / 2))(X))
+    frozen = np.array([[[1, 1, 0, 0], [0, 1, 0, 0]]], bool)
+    np.testing.assert_array_equal(g[frozen], 0.0)
+    np.testing.assert_array_equal(g[~frozen], np.asarray(X)[~frozen])
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_TRACERS", "NoSuchTracer")
+    with pytest.raises(ValueError):
+        W._freeze_extinct(X, lay)
+
+
+def test_freeze_floor_gradient_switch(monkeypatch):
+    """FESOM_RECOM_GRAD_FREEZE_FLOOR=<k> (plan 20261105, 2026-11-13): a phytoplankton type whose N is below k times its
+    floor loses the derivative of its N, C, Chl and Si together; any negative tracer loses its derivative; values are
+    unchanged; it combines with the EXTINCT list; unset, nothing is traced; the floors come from the namelist."""
+    from types import SimpleNamespace
+    from fesom_jax.recom import wiring as W
+    lay = SimpleNamespace(names=("DIN", "DiaN", "DiaC", "DiaChl", "DiaSi", "PhyN", "Zoo2N"))
+    floors = {"PhyN": 1e-6, "DiaN": 2e-6, "CoccoN": 1e-6, "PhaeoN": 1e-6}
+    X = jnp.asarray([[[1.0, 2.4e-6, 3e-5, 1e-5, 1e-6, 0.3, 1e-9],           # diatoms on their floor
+                      [-1e-4, 0.5, 2.0, 1.0, 0.4, 1.5e-5, 0.2]]])          # DIN negative; PhyN above 10 x floor
+    for v in ("FESOM_RECOM_GRAD_FREEZE_EXTINCT", "FESOM_RECOM_GRAD_FREEZE_TRACERS", "FESOM_RECOM_GRAD_FREEZE_FLOOR",
+              "FESOM_RECOM_GRAD_FREEZE_FLOOR_NEG"):
+        monkeypatch.delenv(v, raising=False)
+    assert W._freeze_extinct(X, lay, floors) is X
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_FLOOR", "10")
+    with pytest.raises(ValueError):
+        W._freeze_extinct(X, lay)                                           # the floors are required
+    np.testing.assert_array_equal(np.asarray(W._freeze_extinct(X, lay, floors)), np.asarray(X))
+    grad = lambda: np.asarray(jax.grad(lambda x: jnp.sum(W._freeze_extinct(x, lay, floors) ** 2 / 2))(X))  # noqa: E731
+    frozen = np.array([[[0, 1, 1, 1, 1, 0, 0], [1, 0, 0, 0, 0, 0, 0]]], bool)
+    g = grad()
+    np.testing.assert_array_equal(g[frozen], 0.0)
+    np.testing.assert_array_equal(g[~frozen], np.asarray(X)[~frozen])
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_EXTINCT", "1e-6")          # + the Zoo2 default list
+    frozen[0, 0, 6] = True
+    g = grad()
+    np.testing.assert_array_equal(g[frozen], 0.0)
+    np.testing.assert_array_equal(g[~frozen], np.asarray(X)[~frozen])
+    monkeypatch.delenv("FESOM_RECOM_GRAD_FREEZE_EXTINCT")
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_FLOOR_NEG", "0")              # the phytoplankton clause only
+    frozen[0, 0, 6] = False
+    frozen[0, 1, 0] = False                                                 # the negative DIN stays live
+    g = grad()
+    np.testing.assert_array_equal(g[frozen], 0.0)
+    np.testing.assert_array_equal(g[~frozen], np.asarray(X)[~frozen])
+    np.testing.assert_array_equal(np.asarray(W._freeze_extinct(X, lay, floors)), np.asarray(X))
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_FLOOR_NEG", "1")              # explicit 1 = the default
+    frozen[0, 1, 0] = True
+    np.testing.assert_array_equal(grad()[frozen], 0.0)
+    rcfg = SimpleNamespace(load=lambda: (None, SimpleNamespace(**{
+        "Chl2N_max": 3.15, "NCmax": 0.2, "Chl2N_max_d": 4.2, "NCmax_d": 0.2, "SiCmax": 0.8,
+        "Chl2N_max_c": 3.5, "NCmax_c": 0.15, "Chl2N_max_p": 3.15, "NCmax_p": 0.2})))
+    fl = W.phyto_floors(rcfg)
+    assert fl["DiaN"] == pytest.approx(1e-5 / 4.2) and fl["PhyN"] == pytest.approx(1e-5 / 3.15)
+
+
+def test_freeze_floor_neg_vertical(monkeypatch):
+    """FESOM_RECOM_GRAD_FREEZE_FLOOR_NEG=nbr / column (plan 20261105, 2026-11-17): a negative cell freezes its
+    tracer's vertical neighbours (nbr), grown through mixed interfaces (nbrkv), or that tracer's whole column at the node (column), per tracer and per node;
+    values unchanged; any other value is an error."""
+    from types import SimpleNamespace
+    from fesom_jax.recom import wiring as W
+    lay = SimpleNamespace(names=("DIN", "DetZ2N"))
+    floors = {"PhyN": 1e-6, "DiaN": 2e-6, "CoccoN": 1e-6, "PhaeoN": 1e-6}
+    # two nodes x five levels x two tracers; DetZ2N negative at the surface of node 0, DIN at level 2 of node 1
+    X = np.full((2, 5, 2), 0.5)
+    X[0, 0, 1] = -2e-6
+    X[1, 2, 0] = -1e-4
+    X = jnp.asarray(X)
+    for v in ("FESOM_RECOM_GRAD_FREEZE_EXTINCT", "FESOM_RECOM_GRAD_FREEZE_TRACERS"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_FLOOR", "10")
+    kv = None
+    grad = lambda: np.asarray(jax.grad(lambda x: jnp.sum(W._freeze_extinct(x, lay, floors, kv) ** 2 / 2))(X))  # noqa: E731
+
+    def check(frozen):
+        g = grad()
+        np.testing.assert_array_equal(g[frozen], 0.0)
+        np.testing.assert_array_equal(g[~frozen], np.asarray(X)[~frozen])
+        np.testing.assert_array_equal(np.asarray(W._freeze_extinct(X, lay, floors, kv)), np.asarray(X))
+
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_FLOOR_NEG", "nbr")
+    frozen = np.zeros(X.shape, bool)
+    frozen[0, 0:2, 1] = True
+    frozen[1, 1:4, 0] = True
+    check(frozen)
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_FLOOR_NEG", "column")
+    frozen = np.zeros(X.shape, bool)
+    frozen[0, :, 1] = True
+    frozen[1, :, 0] = True
+    check(frozen)
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_FLOOR_NEG", "1")
+    check(np.asarray(X) < 0)
+    # nbrkv (2026-11-20): nbr, grown through interfaces with Kv > 1e-3. Node 0 as west of Gibraltar (92377): the
+    # negative surface cell, levels 1-3 joined by Kv 0.1 (interfaces 2, 3), so nbr's level 1 carries the freeze to
+    # levels 2-3 and stops at the stratified interface 4. Node 1 stratified throughout: nbr's footprint.
+    kv = np.full((2, 6), 1e-6)
+    kv[0, 2:4] = 0.1
+    kv[:, 5] = 0.0
+    kv = jnp.asarray(kv)
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_FLOOR_NEG", "nbrkv")
+    frozen = np.zeros(X.shape, bool)
+    frozen[0, 0:4, 1] = True
+    frozen[1, 1:4, 0] = True
+    check(frozen)
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_NEG_KV", "1.0")             # no interface mixed: nbr exactly
+    frozen[0, 2:4, 1] = False
+    check(frozen)
+    monkeypatch.delenv("FESOM_RECOM_GRAD_FREEZE_NEG_KV")
+    with pytest.raises(ValueError):
+        W._freeze_extinct(X, lay, floors)                                  # nbrkv needs Kv
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_FLOOR_NEG", "neighbours")
+    with pytest.raises(ValueError):
+        W._freeze_extinct(X, lay, floors)
+
+
+def test_freeze_floor_phycalc_with_coccos(monkeypatch):
+    """With the coccolithophores in the layout (the spectral fork), the floor guard freezes PhyCalc, coccolith calcite,
+    with the coccos and not with PhyN (plan 20261105, 2026-11-17); without them PhyCalc stays with PhyN."""
+    from types import SimpleNamespace
+    from fesom_jax.recom import wiring as W
+    floors = {"PhyN": 1e-6, "DiaN": 2e-6, "CoccoN": 1e-6, "PhaeoN": 1e-6}
+    for v in ("FESOM_RECOM_GRAD_FREEZE_EXTINCT", "FESOM_RECOM_GRAD_FREEZE_TRACERS", "FESOM_RECOM_GRAD_FREEZE_FLOOR_NEG"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("FESOM_RECOM_GRAD_FREEZE_FLOOR", "10")
+    lay = SimpleNamespace(names=("PhyN", "PhyC", "PhyChl", "PhyCalc", "CoccoN", "CoccoC", "CoccoChl"))
+    X = jnp.asarray([[[0.13, 0.9, 0.2, 2e-6, 2.86e-6, 1.9e-5, 1e-5],       # PhyN healthy, coccos on their floor
+                      [3e-6, 2e-5, 1e-5, 2e-6, 0.05, 0.3, 0.1]]])           # PhyN on its floor, coccos healthy
+    g = np.asarray(jax.grad(lambda x: jnp.sum(W._freeze_extinct(x, lay, floors) ** 2 / 2))(X))
+    frozen = np.array([[[0, 0, 0, 1, 1, 1, 1], [1, 1, 1, 0, 0, 0, 0]]], bool)
+    np.testing.assert_array_equal(g[frozen], 0.0)
+    np.testing.assert_array_equal(g[~frozen], np.asarray(X)[~frozen])
+    assert W.phyto_groups(("PhyN", "PhyCalc")) is W.PHYTO_GROUPS
