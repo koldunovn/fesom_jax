@@ -211,7 +211,8 @@ def column_jacobian(fx, st0, cf, day, jac_days, steps_in_day, nodes, names, out,
     nzmax = np.asarray(mesh.nlevels_nod2D) - 1
     ntr = st0.bgc.shape[-1]
     last = max(jac_days) * STEPS_PER_DAY + max(steps_in_day) + 1
-    full = cf.stack(dates(dt, last))
+    dts = dates(dt, last)                            # the forcing a model day at a time: a CORE2 month stacked at once
+    slab = lambda i, j: cf.stack(dts[i:j])           # does not fit one GPU beside the state
 
     def one(s, sf):
         return stepmod.step(s, mesh, fx["op"], zero, params, dt=dt, is_first_step=False, step_forcing=sf,
@@ -231,9 +232,11 @@ def column_jacobian(fx, st0, cf, day, jac_days, steps_in_day, nodes, names, out,
     for d in jac_days:
         for s in steps_in_day:
             k = d * STEPS_PER_DAY + s
-            st = advance(st, jax.tree.map(lambda a: a[done:k], full))
-            done = k
-            sf = jax.tree.map(lambda a: a[k], full)
+            while done < k:
+                j = min(done + STEPS_PER_DAY, k)
+                st = advance(st, slab(done, j))
+                done = j
+            sf = cf.step_forcing(*dts[k])
             x = st.bgc
             for n in nodes:
                 L = int(nzmax[n])
@@ -340,7 +343,8 @@ def term_split(fx, st0, cf, day, jac_days, steps_in_day, nodes, names, out, batc
     nzmax = np.asarray(mesh.nlevels_nod2D) - 1
     ntr = st0.bgc.shape[-1]
     last = max(jac_days) * STEPS_PER_DAY + max(steps_in_day) + 1
-    full = cf.stack(dates(dt, last))
+    dts = dates(dt, last)                            # the forcing a model day at a time: a CORE2 month stacked at once
+    slab = lambda i, j: cf.stack(dts[i:j])           # does not fit one GPU beside the state
     stop = lambda t: jax.tree.map(lambda l: jax.lax.stop_gradient(l) if isinstance(l, jax.Array) else l, t)
 
     def one(s, sf, **extra):
@@ -352,9 +356,11 @@ def term_split(fx, st0, cf, day, jac_days, steps_in_day, nodes, names, out, batc
     for d in jac_days:
         for s in steps_in_day:
             k = d * STEPS_PER_DAY + s
-            st = jax.block_until_ready(advance(st, jax.tree.map(lambda a: a[done:k], full)))
-            done = k
-            samples.append((d, s, st, jax.tree.map(lambda a: a[k], full)))
+            while done < k:
+                j = min(done + STEPS_PER_DAY, k)
+                st = jax.block_until_ready(advance(st, slab(done, j)))
+                done = j
+            samples.append((d, s, st, cf.step_forcing(*dts[k])))
 
     def cut_output(orig):                                # the term's output, a constant
         return lambda *a, **k: stop(orig(*a, **k))
