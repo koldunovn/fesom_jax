@@ -361,6 +361,9 @@ def term_split(fx, st0, cf, day, jac_days, steps_in_day, nodes, names, out, batc
                 st = jax.block_until_ready(advance(st, slab(done, j)))
                 done = j
             samples.append((d, s, st, cf.step_forcing(*dts[k])))
+    del advance, st
+    jax.clear_caches()                                   # the run-up's executable and its constants off the device:
+                                                         # the tangents of a CORE2 step need the GPU to themselves (29347811)
 
     def cut_output(orig):                                # the term's output, a constant
         return lambda *a, **k: stop(orig(*a, **k))
@@ -440,6 +443,8 @@ def term_split(fx, st0, cf, day, jac_days, steps_in_day, nodes, names, out, batc
         finally:
             for m, a, orig in saved:
                 setattr(m, a, orig)
+            del tangents
+            jax.clear_caches()                           # one variant's executable at a time
 
 
 def tracer_report(names, bgc0, gx, top=6):
